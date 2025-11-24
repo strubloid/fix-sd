@@ -1,0 +1,33 @@
+Using locale 'en_US.UTF-8'.
+
+
+Sun Nov 23 16:58:57 2025
+Command line: PhotoRec /log /d /home/strubloid/recovery/recovery-20251123-165852/test-recovery /cmd /dev/sdb partition_none,options,paranoid,fileopt,everything,disable,fileopt,nef,enable,search
+
+PhotoRec 7.1, Data Recovery Utility, July 2019
+Christophe GRENIER <grenier@cgsecurity.org>
+https://www.cgsecurity.org
+OS: Linux, kernel 6.14.0-29-generic (#29~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Thu Aug 14 16:52:50 UTC 2) x86_64
+Compiler: GCC 13.2
+ext2fs lib: 1.47.0, ntfs lib: libntfs-3g, ewf lib: none, libjpeg: libjpeg-turbo-2.1.5, curses lib: ncurses 6.4
+Hard disk list
+Disk /dev/sdb - 63 GB / 58 GiB - CHS 60095 64 32 (RO), sector size=512 - Mass Storage Device
+
+Partition table type (auto): None
+Disk /dev/sdb - 63 GB / 58 GiB (RO) - Mass Storage Device
+Partition table type: None
+   P ISO                      0   0  1 60094  63 32  123074560 [Linux Mint 18.1 MATE 64-bit]
+     ISO9660 blocksize=2048, 63 GB / 58 GiB
+New options :
+ Paranoid : Yes
+ Brute force : No
+ Keep corrupted files : No
+ ext2/ext3 mode : No
+ Expert mode : No
+ Low memory : No
+
+Interface File Select
+
+Interface File Select
+Syntax error in command line: nef,enable,search
+PhotoRec exited normally.

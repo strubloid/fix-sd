@@ -1,0 +1,438 @@
+#!/bin/bash
+
+################################################################################
+# NEF File Validation and Cleanup Script
+# Purpose: Remove corrupted/unreadable NEF files, keep only valid ones
+# Safety: Creates backup before deletion and validates files thoroughly
+################################################################################
+
+set -u  # Exit on undefined variable
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m' # No Color
+
+# Configuration
+MIN_FILE_SIZE=1048576  # 1MB minimum (NEF files are typically much larger)
+BACKUP_DIR=""
+LOG_FILE=""
+
+################################################################################
+# Functions
+################################################################################
+
+print_header() {
+    echo -e "${BLUE}================================${NC}"
+    echo -e "${BLUE}  NEF File Validator & Cleaner${NC}"
+    echo -e "${BLUE}================================${NC}"
+    echo ""
+}
+
+log_message() {
+    local message="$1"
+    echo -e "${GREEN}[$(date '+%Y-%m-%d %H:%M:%S')]${NC} $message"
+    if [[ -n "$LOG_FILE" ]]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] $message" >> "$LOG_FILE"
+    fi
+}
+
+log_error() {
+    local message="$1"
+    echo -e "${RED}[ERROR]${NC} $message" >&2
+    if [[ -n "$LOG_FILE" ]]; then
+        echo "[ERROR] $message" >> "$LOG_FILE"
+    fi
+}
+
+log_warning() {
+    local message="$1"
+    echo -e "${YELLOW}[WARNING]${NC} $message"
+    if [[ -n "$LOG_FILE" ]]; then
+        echo "[WARNING] $message" >> "$LOG_FILE"
+    fi
+}
+
+log_success() {
+    local message="$1"
+    echo -e "${GREEN}[✓]${NC} $message"
+    if [[ -n "$LOG_FILE" ]]; then
+        echo "[✓] $message" >> "$LOG_FILE"
+    fi
+}
+
+log_fail() {
+    local message="$1"
+    echo -e "${RED}[✗]${NC} $message"
+    if [[ -n "$LOG_FILE" ]]; then
+        echo "[✗] $message" >> "$LOG_FILE"
+    fi
+}
+
+check_dependencies() {
+    log_message "Checking dependencies..."
+    
+    local missing_tools=()
+    
+    # Check for file command (should always be available)
+    if ! command -v file &> /dev/null; then
+        missing_tools+=("file")
+    fi
+    
+    # Check for exiftool (best for NEF validation)
+    if ! command -v exiftool &> /dev/null; then
+        log_warning "exiftool not found - will use basic validation only"
+        echo "  For better validation, install: sudo apt-get install exiftool"
+        echo ""
+    fi
+    
+    if [ ${#missing_tools[@]} -ne 0 ]; then
+        log_error "Missing required tools: ${missing_tools[*]}"
+        exit 1
+    fi
+    
+    log_message "Dependencies satisfied"
+}
+
+show_usage() {
+    echo "Usage: $0 <directory> [options]"
+    echo ""
+    echo "Arguments:"
+    echo "  directory     Directory containing .nef files to validate"
+    echo ""
+    echo "Options:"
+    echo "  --dry-run     Show what would be removed without actually deleting"
+    echo "  --no-backup   Skip creating backup of bad files (delete directly)"
+    echo "  --min-size    Minimum file size in bytes (default: 1048576 = 1MB)"
+    echo ""
+    echo "Examples:"
+    echo "  $0 /home/strubloid/recovery/recovery-20251123-170000/test-recovery"
+    echo "  $0 ~/recovery --dry-run"
+    echo "  $0 ~/recovery --no-backup --min-size 5000000"
+    echo ""
+    echo "What this script does:"
+    echo "  1. Scans directory for all .nef files"
+    echo "  2. Validates each file (size, format, readability)"
+    echo "  3. Moves bad files to 'corrupted_files' subdirectory (or deletes with --no-backup)"
+    echo "  4. Keeps only valid, readable .nef files"
+    echo "  5. Generates detailed report"
+    echo ""
+}
+
+validate_nef_file() {
+    local file="$1"
+    local validation_errors=()
+    
+    # Check 1: File exists and is readable
+    if [[ ! -r "$file" ]]; then
+        validation_errors+=("File not readable")
+        echo "${validation_errors[*]}"
+        return 1
+    fi
+    
+    # Check 2: Minimum file size
+    local file_size=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file" 2>/dev/null || echo "0")
+    if [[ $file_size -lt $MIN_FILE_SIZE ]]; then
+        validation_errors+=("Too small: ${file_size} bytes (min: ${MIN_FILE_SIZE})")
+        echo "${validation_errors[*]}"
+        return 1
+    fi
+    
+    # Check 3: File magic/type
+    local file_type=$(file -b "$file" 2>/dev/null)
+    if [[ ! "$file_type" =~ TIFF|image|NEF|RAW ]]; then
+        validation_errors+=("Wrong file type: $file_type")
+        echo "${validation_errors[*]}"
+        return 1
+    fi
+    
+    # Check 4: TIFF/NEF header validation (NEF files start with TIFF header)
+    local header=$(xxd -l 4 -p "$file" 2>/dev/null)
+    # Valid TIFF headers: 4d4d002a (big-endian) or 49492a00 (little-endian)
+    if [[ ! "$header" =~ ^4d4d002a ]] && [[ ! "$header" =~ ^49492a00 ]]; then
+        validation_errors+=("Invalid TIFF/NEF header: $header")
+        echo "${validation_errors[*]}"
+        return 1
+    fi
+    
+    # Check 5: ExifTool validation (if available)
+    if command -v exiftool &> /dev/null; then
+        local exif_output=$(exiftool "$file" 2>&1)
+        local exif_exit=$?
+        
+        if [[ $exif_exit -ne 0 ]]; then
+            validation_errors+=("ExifTool failed to read file")
+            echo "${validation_errors[*]}"
+            return 1
+        fi
+        
+        # Check for critical EXIF fields
+        if ! echo "$exif_output" | grep -qi "File Type"; then
+            validation_errors+=("No EXIF data found")
+            echo "${validation_errors[*]}"
+            return 1
+        fi
+        
+        # Check if ExifTool detected errors
+        if echo "$exif_output" | grep -qi "error\|warning\|corrupt"; then
+            validation_errors+=("EXIF errors detected")
+            echo "${validation_errors[*]}"
+            return 1
+        fi
+        
+        # Validate it's actually a NEF/TIFF
+        if ! echo "$exif_output" | grep -qi "nef\|tiff\|raw"; then
+            validation_errors+=("Not a valid NEF/RAW file")
+            echo "${validation_errors[*]}"
+            return 1
+        fi
+    fi
+    
+    # All checks passed
+    return 0
+}
+
+scan_and_validate() {
+    local target_dir="$1"
+    local dry_run="$2"
+    local no_backup="$3"
+    
+    # Find all NEF files
+    log_message "Scanning directory: $target_dir"
+    
+    local nef_files=()
+    while IFS= read -r -d '' file; do
+        nef_files+=("$file")
+    done < <(find "$target_dir" -type f \( -iname "*.nef" -o -iname "*.tif" -o -iname "*.tiff" \) -print0 2>/dev/null)
+    
+    local total_files=${#nef_files[@]}
+    
+    if [[ $total_files -eq 0 ]]; then
+        log_warning "No .nef files found in $target_dir"
+        return 0
+    fi
+    
+    log_message "Found $total_files NEF/TIFF file(s) to validate"
+    echo ""
+    
+    # Setup backup directory
+    if [[ "$no_backup" != "true" ]] && [[ "$dry_run" != "true" ]]; then
+        BACKUP_DIR="${target_dir}/corrupted_files_$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$BACKUP_DIR"
+        log_message "Corrupted files will be moved to: $BACKUP_DIR"
+        echo ""
+    fi
+    
+    # Counters
+    local valid_count=0
+    local invalid_count=0
+    local current=0
+    
+    # Arrays for reporting
+    local invalid_files=()
+    local invalid_reasons=()
+    
+    # Validate each file
+    for nef_file in "${nef_files[@]}"; do
+        ((current++))
+        local filename=$(basename "$nef_file")
+        local file_size=$(stat -f%z "$nef_file" 2>/dev/null || stat -c%s "$nef_file" 2>/dev/null || echo "0")
+        local file_size_mb=$(echo "scale=2; $file_size / 1048576" | bc)
+        
+        printf "${CYAN}[%d/%d]${NC} Validating: %-30s (%.2f MB) ... " "$current" "$total_files" "$filename" "$file_size_mb"
+        
+        # Validate the file
+        local error_msg
+        error_msg=$(validate_nef_file "$nef_file")
+        local validation_result=$?
+        
+        if [[ $validation_result -eq 0 ]]; then
+            log_success "VALID"
+            ((valid_count++))
+        else
+            log_fail "CORRUPTED: $error_msg"
+            ((invalid_count++))
+            invalid_files+=("$nef_file")
+            invalid_reasons+=("$error_msg")
+            
+            # Handle corrupted file
+            if [[ "$dry_run" == "true" ]]; then
+                echo "  ${YELLOW}[DRY RUN]${NC} Would remove: $nef_file"
+            else
+                if [[ "$no_backup" == "true" ]]; then
+                    rm -f "$nef_file"
+                    echo "  ${RED}[DELETED]${NC} $nef_file"
+                else
+                    mv "$nef_file" "$BACKUP_DIR/"
+                    echo "  ${YELLOW}[MOVED]${NC} To backup directory"
+                fi
+            fi
+        fi
+    done
+    
+    # Print summary
+    echo ""
+    echo -e "${BLUE}================================${NC}"
+    echo -e "${BLUE}  Validation Summary${NC}"
+    echo -e "${BLUE}================================${NC}"
+    echo ""
+    echo "Total files scanned: $total_files"
+    echo -e "${GREEN}Valid files:         $valid_count${NC}"
+    echo -e "${RED}Corrupted files:     $invalid_count${NC}"
+    echo ""
+    
+    if [[ $invalid_count -gt 0 ]]; then
+        echo -e "${YELLOW}Corrupted files list:${NC}"
+        for i in "${!invalid_files[@]}"; do
+            echo "  $((i+1)). $(basename "${invalid_files[$i]}")"
+            echo "      Reason: ${invalid_reasons[$i]}"
+        done
+        echo ""
+        
+        if [[ "$dry_run" == "true" ]]; then
+            echo -e "${YELLOW}DRY RUN MODE - No files were actually removed${NC}"
+        elif [[ "$no_backup" == "true" ]]; then
+            echo -e "${RED}Corrupted files have been DELETED${NC}"
+        else
+            echo -e "${GREEN}Corrupted files moved to: $BACKUP_DIR${NC}"
+            echo "  You can review and permanently delete them later"
+        fi
+    else
+        echo -e "${GREEN}All files are valid! No cleanup needed.${NC}"
+    fi
+    
+    echo ""
+    
+    # Generate detailed report
+    if [[ "$dry_run" != "true" ]]; then
+        local report_file="${target_dir}/validation_report_$(date +%Y%m%d-%H%M%S).txt"
+        {
+            echo "NEF File Validation Report"
+            echo "=========================="
+            echo "Date: $(date)"
+            echo "Directory: $target_dir"
+            echo ""
+            echo "Total files scanned: $total_files"
+            echo "Valid files: $valid_count"
+            echo "Corrupted files: $invalid_count"
+            echo ""
+            
+            if [[ $invalid_count -gt 0 ]]; then
+                echo "Corrupted Files:"
+                echo "----------------"
+                for i in "${!invalid_files[@]}"; do
+                    echo "$((i+1)). ${invalid_files[$i]}"
+                    echo "   Reason: ${invalid_reasons[$i]}"
+                done
+            fi
+            
+            echo ""
+            echo "Valid Files:"
+            echo "------------"
+            find "$target_dir" -type f \( -iname "*.nef" -o -iname "*.tif" -o -iname "*.tiff" \) -exec ls -lh {} \; 2>/dev/null
+        } > "$report_file"
+        
+        log_message "Detailed report saved to: $report_file"
+    fi
+}
+
+################################################################################
+# Main Script
+################################################################################
+
+main() {
+    print_header
+    
+    # Parse arguments
+    if [[ $# -eq 0 ]]; then
+        show_usage
+        exit 1
+    fi
+    
+    local target_dir=""
+    local dry_run="false"
+    local no_backup="false"
+    
+    # Parse first argument (directory)
+    target_dir="$1"
+    shift
+    
+    # Parse options
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run)
+                dry_run="true"
+                shift
+                ;;
+            --no-backup)
+                no_backup="true"
+                shift
+                ;;
+            --min-size)
+                MIN_FILE_SIZE="$2"
+                shift 2
+                ;;
+            -h|--help)
+                show_usage
+                exit 0
+                ;;
+            *)
+                log_error "Unknown option: $1"
+                show_usage
+                exit 1
+                ;;
+        esac
+    done
+    
+    # Validate directory
+    if [[ ! -d "$target_dir" ]]; then
+        log_error "Directory does not exist: $target_dir"
+        exit 1
+    fi
+    
+    # Setup log file
+    LOG_FILE="${target_dir}/cleanup_$(date +%Y%m%d-%H%M%S).log"
+    
+    # Check dependencies
+    check_dependencies
+    echo ""
+    
+    # Show configuration
+    echo -e "${YELLOW}Configuration:${NC}"
+    echo "  Target directory: $target_dir"
+    echo "  Minimum file size: $MIN_FILE_SIZE bytes ($(echo "scale=2; $MIN_FILE_SIZE / 1048576" | bc) MB)"
+    echo "  Dry run: $dry_run"
+    echo "  Skip backup: $no_backup"
+    echo "  Log file: $LOG_FILE"
+    echo ""
+    
+    # Confirm action (unless dry-run)
+    if [[ "$dry_run" != "true" ]]; then
+        echo -e "${RED}WARNING: This will remove corrupted files from your directory${NC}"
+        if [[ "$no_backup" == "true" ]]; then
+            echo -e "${RED}Files will be PERMANENTLY DELETED (no backup)${NC}"
+        else
+            echo -e "${YELLOW}Files will be moved to a 'corrupted_files' subdirectory${NC}"
+        fi
+        echo ""
+        read -p "Continue? (yes/no): " confirm
+        
+        if [[ "$confirm" != "yes" ]]; then
+            log_message "Operation cancelled by user"
+            exit 0
+        fi
+        echo ""
+    fi
+    
+    # Run validation and cleanup
+    scan_and_validate "$target_dir" "$dry_run" "$no_backup"
+    
+    echo ""
+    log_message "Operation completed!"
+}
+
+# Run main function
+main "$@"
